@@ -322,7 +322,7 @@ class OpenAICodexOAuthFlow(OAuthFlow[OpenAICodexCredentials]):
 class OpenAICodexDeviceCode:
     """Device authorization challenge returned by the Codex device-code endpoint."""
 
-    device_auth_id: str
+    device_auth_id: str = field(repr=False)
     user_code: str
     interval: float = _DEFAULT_DEVICE_POLL_INTERVAL
     expires_at: str | None = None
@@ -337,6 +337,9 @@ class _DeviceTokenResponse:
     refresh_token: str | None = None
     id_token: str | None = None
     account_id: str | None = None
+    authorization_code: str | None = None
+    code_challenge: str | None = None
+    code_verifier: str | None = None
     error: str | None = None
     error_description: str | None = None
 
@@ -410,17 +413,17 @@ class OpenAICodexDeviceFlow:
             else:
                 response = await self._http_client.post(self.token_url, json=body_payload)
 
-            if response.status_code in (400, 428):
+            if response.status_code in (400, 403, 404, 428):
                 try:
                     err = _device_token_ta.validate_python(response.json())
                 except ValueError:
                     err = _DeviceTokenResponse()
                 if err.error == 'authorization_pending':
-                    await anyio.sleep(interval)
+                    await anyio.sleep(min(interval, max(0.0, deadline - time.monotonic())))
                     continue
                 if err.error == 'slow_down':
                     interval += timedelta(seconds=5).total_seconds()
-                    await anyio.sleep(interval)
+                    await anyio.sleep(min(interval, max(0.0, deadline - time.monotonic())))
                     continue
                 detail = err.error_description or err.error or response.text[:200]
                 raise CredentialsRefreshError(
@@ -444,16 +447,30 @@ class OpenAICodexDeviceFlow:
                 ) from None
 
             if token_data.error == 'authorization_pending':
-                await anyio.sleep(interval)
+                await anyio.sleep(min(interval, max(0.0, deadline - time.monotonic())))
                 continue
             if token_data.error == 'slow_down':
                 interval += timedelta(seconds=5).total_seconds()
-                await anyio.sleep(interval)
+                await anyio.sleep(min(interval, max(0.0, deadline - time.monotonic())))
                 continue
             if token_data.error:
                 detail = token_data.error_description or token_data.error
                 raise CredentialsRefreshError(f'Device authorization failed: {detail}', _PROVIDER_NAME)
-
+            if token_data.authorization_code and token_data.code_verifier:
+                exchanged = await _post_token_request(
+                    _TOKEN_URL,
+                    {
+                        'grant_type': 'authorization_code',
+                        'code': token_data.authorization_code,
+                        'code_verifier': token_data.code_verifier,
+                        'redirect_uri': 'https://auth.openai.com/deviceauth/callback',
+                        'client_id': self.client_id,
+                    },
+                    _token_response_ta,
+                    provider_name=_PROVIDER_NAME,
+                    http_client=self._http_client,
+                )
+                return _credentials_from_token_response(exchanged, fallback_account_id=token_data.account_id)
             if not token_data.access_token or not token_data.refresh_token:
                 raise CredentialsRefreshError(
                     f'Device token endpoint {self.token_url} returned incomplete token credentials.',
